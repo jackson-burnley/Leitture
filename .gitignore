@@ -1,0 +1,36 @@
+# --- Ambiente Python (cada pessoa recria com requirements.txt) ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- Dados pessoais de quem usa o app ---
+# sublinhados, anotações e resumos salvos de cada PDF
+anotacoes/
+# PDFs que estiverem na pasta (livros, artigos)
+*.pdf
+
+# --- Executável e arquivos de build ---
+# o Leitture.exe (116 MB) vai na página de Releases do GitHub, não no código
+*.exe
+build_exe/work/
+build_exe/dist/
+build/
+dist/
+# a receita build_exe/Leitture.spec FICA no repositório
+
+# --- Atalhos e arquivos do Windows ---
+*.lnk
+Thumbs.db
+desktop.ini
+
+# --- Editores e ferramentas ---
+.vscode/
+.idea/
+.claude/
+*.log
+*.tmp
+*.bak

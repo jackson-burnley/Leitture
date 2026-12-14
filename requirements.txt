@@ -1,0 +1,4 @@
+﻿PySide6
+pymupdf
+edge-tts
+pyinstaller
