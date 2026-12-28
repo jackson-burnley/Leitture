@@ -1,10 +1,11 @@
 """
 Leitture: leitor de PDF com leitura em voz alta.
 
-- Abre um PDF e mostra as páginas para leitura.
+- Abre um PDF e mostra as páginas para leitura. Ao iniciar, reabre o último na página em que parou.
 - Lê o texto em voz alta, parágrafo por parágrafo, marcando em amarelo
   o parágrafo que está sendo lido (e rolando a página até ele).
-- Vozes neurais da Microsoft (online, via edge-tts) ou vozes do Windows (offline).
+- Vozes neurais da Microsoft (online, via edge-tts), do Kokoro (naturais e offline, em
+  kokoro_voz.py) ou do Windows (offline).
 - Clique e arraste para selecionar um trecho: ao soltar aparecem as opções
   (sublinhar, sublinhar e anotar, ler dali, copiar). Botão direito num trecho
   sublinhado: editar anotação / remover.
@@ -15,7 +16,9 @@ Leitture: leitor de PDF com leitura em voz alta.
 
 Atalhos: Espaço = ler/pausar · ← → = parágrafo anterior/próximo ·
 Ctrl+O = abrir · Ctrl + roda do mouse / Ctrl +/- = zoom · clique num parágrafo = ler dali ·
-Ctrl+U = sublinhar o parágrafo atual · Ctrl+B = mostrar/ocultar a aba de sublinhados.
+Ctrl+U = sublinhar o parágrafo atual · Ctrl+B = mostrar/ocultar a aba de sublinhados ·
+Ctrl+G = digitar a página para onde ir · Alt+← = voltar à página de antes do pulo ·
+Ctrl+↑ / Ctrl+↓ = volume.
 """
 
 from __future__ import annotations
@@ -26,10 +29,10 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import unicodedata
 import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,20 +41,23 @@ from pathlib import Path
 import pymupdf
 import edge_tts
 
+import kokoro_voz
 import resumo
+import volume
 
 from PySide6.QtCore import (
-    QEventLoop, QObject, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QTimer, QUrl, Signal,
+    QEvent, QEventLoop, QObject, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPalette, QPen, QPixmap,
+    QAction, QColor, QFont, QIcon, QImage, QIntValidator, QKeySequence, QPainter, QPalette, QPen, QPixmap,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtTextToSpeech import QTextToSpeech
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDockWidget, QRadioButton, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDockWidget, QRadioButton, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSlider, QStyle, QTabWidget, QToolBar, QVBoxLayout, QWidget,
+    QScrollArea, QSlider, QStyle, QTabWidget, QTextBrowser, QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QWidgetAction,
 )
 
 APP_NAME = "Leitture"
@@ -62,6 +68,7 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = RES_DIR = Path(__file__).resolve().parent
 NOTES_DIR = APP_DIR / "anotacoes"
+KOKORO_DIR = APP_DIR / "vozes" / "kokoro"   # modelo baixado à parte (ver README)
 CACHE_DIR = Path(tempfile.gettempdir()) / "leitor_pdf_tts"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -146,6 +153,25 @@ def split_chunks(text: str, first: int = 220, rest: int = 650) -> list[str]:
     if cur:
         chunks.append(cur)
     return chunks or [text]
+
+
+def split_chunks_quick(text: str, rest: int = 650) -> list[str]:
+    """Como split_chunks, mas com um começo bem curto (uma frase, ou até uma vírgula).
+
+    Usado quando a pessoa manda ler um parágrafo ainda sem áudio: a voz online demora
+    uns 5 s para gerar 220 letras e uns 2,5 s para gerar 80.
+    """
+    if len(text) <= 130:
+        return [text]
+    cut = 0
+    for pattern, lo, hi in ((r"[.!?…;:]\s+", 40, 130), (r",\s+", 40, 130)):
+        ends = [m.end() for m in re.finditer(pattern, text[:hi]) if m.end() >= lo]
+        if ends:
+            cut = ends[0]
+            break
+    if not cut:
+        return split_chunks(text, rest=rest)
+    return [text[:cut].strip()] + split_chunks(text[cut:].strip(), rest=rest)
 
 
 def _clean(text: str) -> str:
@@ -331,13 +357,22 @@ class AnnotationStore:
 # --------------------------------------------------------------------------
 
 class EdgeSynth(QObject):
+    """Gera os mp3 da voz online numa thread própria, vários ao mesmo tempo."""
     ready = Signal(str, str)    # chave, caminho do mp3
     failed = Signal(str, str)   # chave, erro
+    _done = Signal(str, object, str)   # interno (thread da voz -> thread da janela)
+
+    PARALLEL = 4       # trechos adiantados gerados ao mesmo tempo
+    STALL = 5.0        # segundos sem chegar nada = conexão travada, tenta de novo
+    ATTEMPTS = 3
 
     def __init__(self):
         super().__init__()
-        self.pool = ThreadPoolExecutor(max_workers=3)
-        self.pending: set[str] = set()
+        self.pending: dict[str, dict] = {}   # só a thread da janela mexe aqui
+        self._done.connect(self._on_done)
+        self.loop = asyncio.new_event_loop()
+        self.slots = asyncio.Semaphore(self.PARALLEL)
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
 
     @staticmethod
     def key_for(text: str, voice: str, rate: str) -> str:
@@ -350,33 +385,78 @@ class EdgeSynth(QObject):
         p = self.path_for(key)
         return p.exists() and p.stat().st_size > 0
 
-    def request(self, text: str, voice: str, rate: str) -> str:
+    def request(self, text: str, voice: str, rate: str, urgent=False) -> str:
+        """urgent=True: é o trecho que a pessoa está esperando, então não entra na fila."""
         key = self.key_for(text, voice, rate)
         path = self.path_for(key)
-        if path.exists() and path.stat().st_size > 0:
+        if self.is_cached(key):
             QTimer.singleShot(0, lambda: self.ready.emit(key, str(path)))
         elif key not in self.pending:
-            self.pending.add(key)
-            self.pool.submit(self._work, key, text, voice, rate, path)
+            job: dict = {}
+            self.pending[key] = job
+            job["future"] = asyncio.run_coroutine_threadsafe(
+                self._work(key, job, text, voice, rate, path, urgent), self.loop)
         return key
 
-    def _work(self, key, text, voice, rate, path: Path):
-        tmp = path.with_suffix(".part")
+    def keep_only(self, keys: set[str]):
+        """Cancela o que não interessa mais (a pessoa pulou para outro lugar)."""
+        for key in [k for k in self.pending if k not in keys]:
+            self.pending.pop(key)["future"].cancel()
+
+    def _on_done(self, key: str, job: dict, err: str):
+        if self.pending.get(key) is not job:
+            return   # cancelado
+        del self.pending[key]
+        if err:
+            self.failed.emit(key, err)
+        else:
+            self.ready.emit(key, str(self.path_for(key)))
+
+    async def _work(self, key, job, text, voice, rate, path: Path, urgent: bool):
+        err = ""
         try:
-            async def run():
-                comm = edge_tts.Communicate(text, voice, rate=rate)
-                await comm.save(str(tmp))
-            asyncio.run(run())
-            os.replace(tmp, path)
-            self.pending.discard(key)
-            self.ready.emit(key, str(path))
+            if urgent:
+                await self._generate(text, voice, rate, path)
+            else:
+                async with self.slots:
+                    await self._generate(text, voice, rate, path)
         except Exception as e:  # noqa: BLE001
-            self.pending.discard(key)
+            err = f"{type(e).__name__}: {e}"
+        try:
+            self._done.emit(key, job, err)
+        except RuntimeError:
+            pass   # o app está fechando
+
+    async def _generate(self, text, voice, rate, path: Path):
+        for attempt in range(1, self.ATTEMPTS + 1):
+            tmp = path.with_name(f"{path.stem}.{uuid.uuid4().hex[:8]}.part")
             try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self.failed.emit(key, f"{type(e).__name__}: {e}")
+                await self._download(text, voice, rate, tmp)
+                os.replace(tmp, path)
+                return
+            except Exception:  # noqa: BLE001
+                if attempt == self.ATTEMPTS:
+                    raise
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            await asyncio.sleep(attempt)
+
+    async def _download(self, text, voice, rate, tmp: Path):
+        stream = edge_tts.Communicate(text, voice, rate=rate, max_retries=0).stream()
+        try:
+            with open(tmp, "wb") as f:
+                while True:
+                    try:
+                        part = await asyncio.wait_for(anext(stream), self.STALL)
+                    except StopAsyncIteration:
+                        return
+                    if part["type"] == "audio":
+                        f.write(part["data"])
+        finally:
+            await stream.aclose()
 
 
 # --------------------------------------------------------------------------
@@ -388,7 +468,8 @@ class Reader(QObject):
     stateChanged = Signal(str)        # "parado", "carregando", "lendo", "pausado"
     onlineFailed = Signal(str)
 
-    PREFETCH = 2
+    AHEAD_CHARS = 900   # quanto texto deixar pronto adiante: ~1 min de voz em 1x
+    AHEAD_MAX = 8       # no máximo tantos trechos
 
     def __init__(self):
         super().__init__()
@@ -401,13 +482,27 @@ class Reader(QObject):
         self._chunk_cache: dict[int, list[str]] = {}
         self._waiting_key: str | None = None
 
-        self.synth = EdgeSynth()
-        self.synth.ready.connect(self._on_ready)
-        self.synth.failed.connect(self._on_failed)
+        self.synths = {"edge": EdgeSynth(), "kokoro": kokoro_voz.KokoroSynth(KOKORO_DIR, CACHE_DIR)}
+        for synth in self.synths.values():
+            synth.ready.connect(self._on_ready)
+            synth.failed.connect(self._on_failed)
 
         self.player = QMediaPlayer()
         self.audio = QAudioOutput()
         self.audio.setVolume(1.0)
+        self.volume = 1.0            # acima de 1.0 o trecho é amplificado antes de tocar
+        self._path = ""              # arquivo do trecho atual
+        self._samples: tuple | None = None    # (arquivo, amostras) do último trecho aberto
+        self._boost = 1.0            # amplificação do que está tocando agora
+        self._boosted: Path | None = None     # wav amplificado que está tocando
+        for old in CACHE_DIR.glob("volume-*.wav"):   # sobras da última vez
+            self._drop_file(old)
+        self._load_gen = 0
+        self._seek: int | None = None   # para onde voltar ao trocar o volume no meio
+        self._boost_timer = QTimer(self)
+        self._boost_timer.setSingleShot(True)
+        self._boost_timer.setInterval(200)    # espera a pessoa parar de arrastar
+        self._boost_timer.timeout.connect(self._reload_boost)
         self.player.setAudioOutput(self.audio)
         self.player.mediaStatusChanged.connect(self._on_media_status)
         self.use_player_rate = (
@@ -420,6 +515,11 @@ class Reader(QObject):
         self.local = QTextToSpeech()
         self.local.stateChanged.connect(self._on_local_state)
         self._said_gen = 0
+
+    @property
+    def synth(self):
+        """Quem gera o áudio da voz atual em arquivo; None nas vozes do Windows, que falam direto."""
+        return self.synths.get(self.voice[0])
 
     # ----- configuração -----
     def set_paragraphs(self, paras):
@@ -435,7 +535,12 @@ class Reader(QObject):
     def set_voice(self, voice):
         if voice == self.voice:
             return
+        if self.synth and voice[0] != self.voice[0]:
+            self.synth.keep_only(set())
         self.voice = voice
+        self._chunk_cache = {}   # o tamanho dos trechos depende da voz
+        if voice[0] == "kokoro":
+            self.synth.warm_up()
         if self.state in ("lendo", "carregando"):
             self._start(self.current)
         elif self.state == "pausado":
@@ -444,13 +549,82 @@ class Reader(QObject):
 
     def set_speed(self, speed: float):
         self.speed = speed
-        if self.voice[0] == "edge":
+        if self.synth:
             if self.use_player_rate:
                 self.player.setPlaybackRate(speed)
             elif self.state in ("lendo", "carregando"):
                 self._start(self.current)
         else:
             self.local.setRate(max(-1.0, min(1.0, speed - 1.0)))
+
+    def set_volume(self, v: float):
+        """1.0 = 100%. As vozes do Windows falam direto pelo sistema e param em 100%."""
+        self.volume = v
+        self.audio.setVolume(min(1.0, v))
+        self.local.setVolume(min(1.0, v))
+        if self._path and max(1.0, v) != self._boost:
+            self._boost_timer.start()
+
+    def _reload_boost(self):
+        """Troca o trecho que está tocando pela versão no volume novo, no mesmo ponto."""
+        if self._path and self.state in ("lendo", "pausado") and max(1.0, self.volume) != self._boost:
+            self._load(self._path, keep_position=True)
+
+    def _load(self, path: str, keep_position=False):
+        self._path = path
+        self._load_gen += 1
+        gen, boost = self._load_gen, max(1.0, self.volume)
+
+        def use(samples):
+            if gen != self._load_gen:
+                return   # já pulou para outro trecho
+            if samples is not None:
+                self._samples = (path, samples)
+            if self.state not in ("carregando", "lendo") and not keep_position:
+                return
+            if keep_position:
+                if self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
+                    return
+                # se já havia uma troca em andamento, vale o ponto dela (o player ainda está em 0)
+                seek = self._seek if self._seek is not None else self.player.position()
+            self._seek = None
+            self._boost = boost
+            # arquivo, e não QBuffer: o player lê em outra thread, e um QBuffer do Python trava o app
+            old, self._boosted = self._boosted, None
+            target = path
+            if samples is not None:
+                try:
+                    new = CACHE_DIR / f"volume-{uuid.uuid4().hex[:8]}.wav"
+                    new.write_bytes(volume.to_wav(volume.amplify(samples, boost)))
+                    self._boosted, target = new, str(new)
+                except OSError:
+                    pass   # disco cheio: toca no volume normal
+            self.player.setSource(QUrl.fromLocalFile(target))
+            self._drop_file(old)
+            if keep_position:
+                # só agora: durante o setSource o player ainda avisa "carregado" do áudio antigo
+                self._seek = seek
+                self._resume_seek(self.player.mediaStatus())
+            if self.use_player_rate:
+                self.player.setPlaybackRate(self.speed)
+            if not keep_position:
+                self.player.play()
+                self._set_state("lendo")
+
+        if boost == 1.0:
+            use(None)
+        elif self._samples and self._samples[0] == path:
+            use(self._samples[1])
+        else:
+            volume.Decoder(path, use, self)
+
+    @staticmethod
+    def _drop_file(path: Path | None):
+        try:
+            if path:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass   # o player ainda não soltou; é apagado na próxima vez que o app abrir
 
     def _edge_rate(self) -> str:
         if self.use_player_rate:
@@ -478,7 +652,7 @@ class Reader(QObject):
     def pause(self):
         if self.state != "lendo":
             return
-        if self.voice[0] == "edge":
+        if self.synth:
             self.player.pause()
         else:
             self.local.pause()
@@ -487,7 +661,7 @@ class Reader(QObject):
     def resume(self):
         if self.state != "pausado":
             return
-        if self.voice[0] == "edge":
+        if self.synth:
             if self.player.mediaStatus() in (QMediaPlayer.MediaStatus.NoMedia,
                                               QMediaPlayer.MediaStatus.EndOfMedia):
                 # pausou enquanto o próximo trecho ainda era gerado
@@ -533,6 +707,8 @@ class Reader(QObject):
 
     def _halt_audio(self):
         self._waiting_key = None
+        self._path, self._seek = "", None
+        self._load_gen += 1
         self._said_gen += 1
         self.player.stop()
         self.player.setSource(QUrl())
@@ -541,13 +717,19 @@ class Reader(QObject):
 
     def _chunks(self, idx: int) -> list[str]:
         if idx not in self._chunk_cache:
-            self._chunk_cache[idx] = split_chunks(self.paras[idx].text)
+            # o Kokoro gera um trecho por vez: trechos menores ficam prontos mais cedo
+            rest = 300 if self.voice[0] == "kokoro" else 650
+            self._chunk_cache[idx] = split_chunks(self.paras[idx].text, rest=rest)
         return self._chunk_cache[idx]
 
-    def _upcoming(self, idx: int, chunk: int, n: int):
-        """Os próximos n pedaços de texto depois de (idx, chunk)."""
-        out = []
-        while len(out) < n:
+    def _upcoming(self, idx: int, chunk: int):
+        """Os próximos pedaços de texto depois de (idx, chunk), até dar ~1 min de voz.
+
+        Conta letras, não pedaços: dois títulos curtos acabam antes de o seguinte ficar pronto.
+        """
+        out: list[str] = []
+        goal = self.AHEAD_CHARS * max(1.0, self.speed)
+        while len(out) < self.AHEAD_MAX and sum(map(len, out)) < goal:
             chunk += 1
             if chunk >= len(self._chunks(idx)):
                 idx, chunk = idx + 1, 0
@@ -556,8 +738,14 @@ class Reader(QObject):
             out.append(self._chunks(idx)[chunk])
         return out
 
-    def _start(self, idx: int):
+    def _start(self, idx: int, following=False):
+        """following=True: continuação natural da leitura (o áudio já foi adiantado)."""
         self._halt_audio()
+        if not following and self.synth:
+            first = self.synth.key_for(self._chunks(idx)[0], self.voice[1], self._edge_rate())
+            if not self.synth.is_cached(first):
+                rest = 300 if self.voice[0] == "kokoro" else 650
+                self._chunk_cache[idx] = split_chunks_quick(self.paras[idx].text, rest)
         self.current = idx
         self.currentChanged.emit(idx)
         self._play_chunk(0)
@@ -565,15 +753,17 @@ class Reader(QObject):
     def _play_chunk(self, c: int):
         self.chunk = c
         text = self._chunks(self.current)[c]
-        if self.voice[0] == "edge":
+        if self.synth:
             rate = self._edge_rate()
             key = self.synth.key_for(text, self.voice[1], rate)
             # entre trechos já em cache continua "lendo"; vindo de parado/pausado precisa sair dele
             if not self.synth.is_cached(key) or self.state != "lendo":
                 self._set_state("carregando")
             self._waiting_key = key
-            self.synth.request(text, self.voice[1], rate)
-            for t in self._upcoming(self.current, c, self.PREFETCH):
+            ahead = self._upcoming(self.current, c)
+            self.synth.keep_only({key} | {self.synth.key_for(t, self.voice[1], rate) for t in ahead})
+            self.synth.request(text, self.voice[1], rate, urgent=True)
+            for t in ahead:
                 self.synth.request(t, self.voice[1], rate)
         else:
             self._set_state("lendo")
@@ -588,7 +778,7 @@ class Reader(QObject):
         if self.chunk + 1 < len(self._chunks(self.current)):
             self._play_chunk(self.chunk + 1)
         elif self.current < len(self.paras) - 1:
-            self._start(self.current + 1)
+            self._start(self.current + 1, following=True)
         else:
             self.stop()
 
@@ -596,11 +786,8 @@ class Reader(QObject):
         if key != self._waiting_key or self.state not in ("carregando", "lendo"):
             return
         self._waiting_key = None
-        self.player.setSource(QUrl.fromLocalFile(path))
-        if self.use_player_rate:
-            self.player.setPlaybackRate(self.speed)
-        self.player.play()
-        self._set_state("lendo")
+        self._seek = None
+        self._load(path)
 
     def _on_failed(self, key, err):
         if key != self._waiting_key:
@@ -609,9 +796,28 @@ class Reader(QObject):
         self._set_state("parado")
         self.onlineFailed.emit(err)
 
+    def _resume_seek(self, status):
+        """Depois de trocar o volume no meio do trecho: volta ao mesmo ponto quando ele carregar."""
+        if self._seek is None or status not in (QMediaPlayer.MediaStatus.LoadedMedia,
+                                            QMediaPlayer.MediaStatus.BufferedMedia):
+            return
+        gen = self._load_gen
+
+        def go():
+            if gen != self._load_gen or self._seek is None:
+                return
+            pos, self._seek = self._seek, None
+            self.player.setPosition(pos)
+            if self.state == "lendo":
+                self.player.play()
+            else:
+                self.player.pause()
+        QTimer.singleShot(0, go)
+
     def _on_media_status(self, status):
+        self._resume_seek(status)
         if status == QMediaPlayer.MediaStatus.EndOfMedia and self.state == "lendo" \
-                and self.voice[0] == "edge":
+                and self.synth:
             self._advance()
         elif status == QMediaPlayer.MediaStatus.InvalidMedia and self.state == "lendo":
             self._advance()
@@ -859,6 +1065,7 @@ class PdfView(QScrollArea):
         self.summary_marks: dict[int, list[pymupdf.Rect]] = {}
         self.zoom = 1.0
         self.fit_width = True
+        self._anchor: tuple[int, float] | None = None   # posição a manter durante a troca de zoom
         self.cache: OrderedDict[tuple, QPixmap] = OrderedDict()
         self.pages: list[PageWidget] = []
 
@@ -899,6 +1106,7 @@ class PdfView(QScrollArea):
         for i, para in enumerate(paras):
             self.page_paras.setdefault(para.page, []).append(i)
         self.current = -1
+        self._anchor = None
         self.highlights, self._hl_by_page = {}, {}
         self._words, self._text_left = {}, {}
         self.override, self.summary_marks = None, {}
@@ -912,9 +1120,15 @@ class PdfView(QScrollArea):
             w.highlightContext.connect(self.highlightContext)
             w.selectionMade.connect(self.selectionMade)
             self.lay.addWidget(w, 0, Qt.AlignHCenter)
+            w.show()   # o Qt só mostraria depois, e página escondida não conta na rolagem
             self.pages.append(w)
         self.zoomChanged.emit(self.zoom)
         self.verticalScrollBar().setValue(0)
+
+    def _sync_layout(self):
+        """Posiciona as páginas e atualiza o limite da rolagem já, sem esperar o próximo ciclo."""
+        self.lay.activate()
+        QApplication.sendEvent(self, QEvent(QEvent.LayoutRequest))
 
     def _fit_zoom(self) -> float:
         if not self.doc:
@@ -930,15 +1144,20 @@ class PdfView(QScrollArea):
         z = max(0.3, min(5.0, z))
         if abs(z - self.zoom) < 1e-3:
             return
-        sb = self.verticalScrollBar()
-        frac = sb.value() / max(1, sb.maximum())
+        if self._anchor is None:
+            self._anchor = self.position()
+            QTimer.singleShot(0, self._restore_anchor)
         self.zoom = z
         self.cache.clear()
         for w in self.pages:
             w.update_size()
         self.inner.adjustSize()
-        QTimer.singleShot(0, lambda: sb.setValue(int(frac * sb.maximum())))
         self.zoomChanged.emit(z)
+
+    def _restore_anchor(self):
+        anchor, self._anchor = self._anchor, None
+        if anchor:
+            self.restore_position(*anchor)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -981,7 +1200,7 @@ class PdfView(QScrollArea):
         """Rola até o parágrafo, se ele não estiver visível."""
         if not 0 <= idx < len(self.paras):
             return
-        self.lay.activate()
+        self._sync_layout()
         para = self.paras[idx]
         w = self.pages[para.page]
         r = para.rect
@@ -995,7 +1214,7 @@ class PdfView(QScrollArea):
     def scroll_to_rect(self, pno: int, r: pymupdf.Rect):
         if not 0 <= pno < len(self.pages):
             return
-        self.lay.activate()   # garante posições atualizadas logo depois de abrir o PDF
+        self._sync_layout()   # garante posições atualizadas logo depois de abrir o PDF
         w = self.pages[pno]
         top = w.y() + int(r.y0 * self.zoom)
         bottom = w.y() + int(r.y1 * self.zoom)
@@ -1054,14 +1273,15 @@ class PdfView(QScrollArea):
             if 0 <= pno < len(self.pages):
                 self.pages[pno].update()
 
-    def set_reading_override(self, pno: int | None, rects: list[pymupdf.Rect] | None = None):
+    def set_reading_override(self, pno: int | None, rects: list[pymupdf.Rect] | None = None,
+                             scroll=True):
         """Marca em amarelo uma frase (leitura do resumo) em vez de um parágrafo."""
         old = self.override[0] if self.override else None
         self.override = (pno, rects or []) if pno is not None else None
         for p in {old, pno}:
             if p is not None and 0 <= p < len(self.pages):
                 self.pages[p].update()
-        if self.override and rects:
+        if self.override and rects and scroll:
             self.scroll_to_rect(pno, rects[0])
 
     def set_summary_marks(self, marks: dict[int, list[pymupdf.Rect]]):
@@ -1089,6 +1309,20 @@ class PdfView(QScrollArea):
     def go_to_page(self, pno: int):
         if 0 <= pno < len(self.pages):
             self.verticalScrollBar().setValue(self.pages[pno].y() - 12)
+
+    def position(self) -> tuple[int, float]:
+        """Onde está o topo da tela: (página, fração da altura dela). Não depende do zoom."""
+        y = self.verticalScrollBar().value()
+        for w in self.pages:
+            if w.y() + w.height() > y:
+                return w.pno, (y - w.y()) / max(1, w.height())
+        return 0, 0.0
+
+    def restore_position(self, pno: int, frac: float):
+        if 0 <= pno < len(self.pages):
+            self._sync_layout()   # garante posições atualizadas logo depois de abrir o PDF
+            w = self.pages[pno]
+            self.verticalScrollBar().setValue(w.y() + round(frac * w.height()))
 
     def _emit_page(self, *_):
         self.pageChanged.emit(self.current_page())
@@ -1259,6 +1493,43 @@ class HighlightsPanel(QWidget):
 # Aba "Resumo": frases principais do PDF (resumo extrativo, sem IA)
 # --------------------------------------------------------------------------
 
+class SummaryText(QTextBrowser):
+    """Texto corrido do resumo. Cada frase é um link discreto: clique leva até ela no PDF,
+    dois cliques ouvem a partir dela e o botão direito abre o menu da frase."""
+    sentenceClicked = Signal(int)
+    sentenceDoubleClicked = Signal(int)
+    sentenceMenu = Signal(int, QPoint)
+
+    def __init__(self):
+        super().__init__()
+        self.setOpenLinks(False)
+        self.setOpenExternalLinks(False)
+        self.anchorClicked.connect(self._on_anchor)
+
+    @staticmethod
+    def _pos(href: str) -> int:
+        return int(href[1:]) if href.startswith("s") and href[1:].isdigit() else -1
+
+    def _on_anchor(self, url):
+        pos = self._pos(url.toString())
+        if pos >= 0:
+            self.sentenceClicked.emit(pos)
+
+    def mouseDoubleClickEvent(self, e):
+        pos = self._pos(self.anchorAt(e.position().toPoint()))
+        if pos >= 0:
+            self.sentenceDoubleClicked.emit(pos)
+        else:
+            super().mouseDoubleClickEvent(e)
+
+    def contextMenuEvent(self, e):
+        pos = self._pos(self.anchorAt(e.pos()))
+        if pos >= 0:
+            self.sentenceMenu.emit(pos, e.globalPos())
+        else:
+            super().contextMenuEvent(e)
+
+
 class SummaryPanel(QWidget):
     sizeChanged = Signal(str)
     listenRequested = Signal(int)          # posição da frase no resumo
@@ -1311,18 +1582,15 @@ class SummaryPanel(QWidget):
         self.msg.setStyleSheet(f"color: {MUTED_TEXT}; padding: 24px;")
         lay.addWidget(self.msg)
 
-        self.list = QListWidget()
-        self.list.setWordWrap(True)
-        self.list.setTextElideMode(Qt.ElideNone)
-        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
-        self.list.setStyleSheet("QListWidget::item { padding: 4px 2px; }")
-        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.list.itemClicked.connect(self._on_click)
-        self.list.itemDoubleClicked.connect(self._on_double)
-        self.list.customContextMenuRequested.connect(self._on_menu)
-        lay.addWidget(self.list, 1)
-        self.list.hide()
-        self._items: list[QListWidgetItem] = []
+        self.text = SummaryText()
+        self.text.sentenceClicked.connect(self.jumpRequested)
+        self.text.sentenceDoubleClicked.connect(self.listenRequested)
+        self.text.sentenceMenu.connect(self.contextRequested)
+        lay.addWidget(self.text, 1)
+        self.text.hide()
+        self._sents: list[tuple[int, str]] = []
+        self._npages = 0
+        self._current = -1
 
     def set_size(self, size: str):
         rb = self.radios.get(size)
@@ -1334,61 +1602,60 @@ class SummaryPanel(QWidget):
     def show_message(self, text: str):
         self.msg.setText(text)
         self.msg.show()
-        self.list.hide()
+        self.text.hide()
         self.info.setText("")
 
-    def set_sentences(self, sents: list[tuple[int, str]], total: int):
-        """sents: (página começando em 0, texto) na ordem do documento."""
-        self.list.clear()
-        self._items = []
+    def set_sentences(self, sents: list[tuple[int, str]], total: int, npages: int):
+        """sents: (página começando em 0, texto) na ordem do documento.
+
+        Mostra um resumo corrido por bloco de 50 páginas ("Páginas 1–50"), em vez de
+        separar frase por página.
+        """
+        self._sents, self._npages, self._current = list(sents), npages, -1
         if not sents:
             self.show_message("Não encontrei frases suficientes para resumir este PDF.")
             return
-        bold = QFont(self.font())
-        bold.setBold(True)
-        last_page = None
-        words = 0
-        for pos, (page, text) in enumerate(sents):
-            if page != last_page:
-                h = QListWidgetItem(f"Pág. {page + 1}")
-                h.setFont(bold)
-                h.setFlags(Qt.ItemIsEnabled)
-                self.list.addItem(h)
-                last_page = page
-            it = QListWidgetItem(f"•  {text}")
-            it.setData(Qt.UserRole, pos)
-            self.list.addItem(it)
-            self._items.append(it)
-            words += len(text.split())
+        words = sum(len(t.split()) for _, t in sents)
         minutes = max(1, round(words / 150))
-        self.info.setText(f"{len(sents)} frases de {total} · uns {minutes} min ouvindo")
+        nblocks = len({p // resumo.BLOCK_PAGES for p, _ in sents})
+        blocks = "1 bloco" if nblocks == 1 else f"{nblocks} blocos de 50 páginas"
+        self.info.setText(f"{len(sents)} frases de {total} · {blocks} · uns {minutes} min ouvindo")
+        self._render()
         self.msg.hide()
-        self.list.show()
+        self.text.show()
 
     def select_pos(self, pos: int):
-        if 0 <= pos < len(self._items):
-            it = self._items[pos]
-            self.list.setCurrentItem(it)
-            self.list.scrollToItem(it)
+        """Marca a frase que está sendo lida e rola o texto até ela."""
+        if 0 <= pos < len(self._sents) and pos != self._current:
+            self._current = pos
+            self._render()
+            self.text.scrollToAnchor(f"a{pos}")
 
-    def _pos_of(self, it) -> int:
-        d = it.data(Qt.UserRole) if it else None
-        return d if isinstance(d, int) else -1
+    def clear_current(self):
+        if self._current != -1:
+            self._current = -1
+            self._render()
 
-    def _on_click(self, it):
-        pos = self._pos_of(it)
-        if pos >= 0:
-            self.jumpRequested.emit(pos)
-
-    def _on_double(self, it):
-        pos = self._pos_of(it)
-        if pos >= 0:
-            self.listenRequested.emit(pos)
-
-    def _on_menu(self, p):
-        pos = self._pos_of(self.list.itemAt(p))
-        if pos >= 0:
-            self.contextRequested.emit(pos, self.list.viewport().mapToGlobal(p))
+    def _render(self):
+        fg = self.text.palette().color(QPalette.Text).name()
+        parts = []
+        last_block = None
+        for pos, (page, text) in enumerate(self._sents):
+            block = page // resumo.BLOCK_PAGES
+            if block != last_block:
+                if last_block is not None:
+                    parts.append("</p>")
+                label = resumo.block_label(page, self._npages)
+                parts.append(f'<p style="margin-top:14px; margin-bottom:6px;">'
+                             f'<b style="font-size:11pt;">{_html(label)}</b></p>'
+                             f'<p style="margin-top:0; line-height:140%;">')
+                last_block = block
+            style = f"color:{fg}; text-decoration:none;"
+            if pos == self._current:
+                style = "color:#1b1b1b; background-color:#ffd60a; text-decoration:none;"
+            parts.append(f'<a name="a{pos}"></a><a href="s{pos}" style="{style}">{_html(text)}</a> ')
+        parts.append("</p>")
+        self.text.setHtml("".join(parts))
 
 
 # --------------------------------------------------------------------------
@@ -1405,6 +1672,8 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("LeitorPDF", "LeitorPDF")
         self.doc = None
         self.path: str | None = None
+        self._back_pos: tuple[int, float] | None = None   # onde a tela estava antes de pular de página
+        self._hold_view = False   # pulou de página com a voz lendo: a tela não volta sozinha
 
         self.reader = Reader()
         self.view = PdfView()
@@ -1463,6 +1732,12 @@ class MainWindow(QMainWindow):
         self.view.zoomChanged.connect(lambda z: self.zoom_lbl.setText(f"{round(z * 100)}%"))
         self.view.pageChanged.connect(self._on_page)
 
+        # salva a posição pouco depois de parar de rolar/ler, para não depender de fechar o app
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(1500)
+        self._save_timer.timeout.connect(self._save_position)
+
         self._restore_prefs()
         self._on_state("parado")
 
@@ -1497,13 +1772,13 @@ class MainWindow(QMainWindow):
         self.a_prev = QAction(st.standardIcon(QStyle.SP_MediaSkipBackward), "", self)
         self.a_prev.setToolTip("Parágrafo anterior (←)")
         self.a_prev.setShortcut(Qt.Key_Left)
-        self.a_prev.triggered.connect(self.reader.prev)
+        self.a_prev.triggered.connect(lambda: self._step(self.reader.prev))
         tb.addAction(self.a_prev)
 
         self.a_play = QAction(st.standardIcon(QStyle.SP_MediaPlay), "Ler", self)
         self.a_play.setToolTip("Ler / pausar (Espaço)")
         self.a_play.setShortcut(Qt.Key_Space)
-        self.a_play.triggered.connect(self.reader.toggle)
+        self.a_play.triggered.connect(self._toggle_read)
         tb.addAction(self.a_play)
 
         self.a_stop = QAction(st.standardIcon(QStyle.SP_MediaStop), "", self)
@@ -1514,15 +1789,42 @@ class MainWindow(QMainWindow):
         self.a_next = QAction(st.standardIcon(QStyle.SP_MediaSkipForward), "", self)
         self.a_next.setToolTip("Próximo parágrafo (→)")
         self.a_next.setShortcut(Qt.Key_Right)
-        self.a_next.triggered.connect(self.reader.next)
+        self.a_next.triggered.connect(lambda: self._step(self.reader.next))
         tb.addAction(self.a_next)
+        tb.addSeparator()
+
+        # antes da voz e do zoom: em janela estreita, o que sobra da barra vai para o menu »
+        tb.addWidget(QLabel(" Página "))
+        self.page_edit = QLineEdit()
+        self.page_edit.setFixedWidth(52)
+        self.page_edit.setAlignment(Qt.AlignCenter)
+        self.page_edit.setToolTip("Digite a página e aperte Enter (Ctrl+G)")
+        self.page_edit.setEnabled(False)
+        self.page_edit.returnPressed.connect(self._go_to_typed_page)
+        self.page_edit.installEventFilter(self)
+        tb.addWidget(self.page_edit)
+        self.page_lbl = QLabel("")
+        tb.addWidget(self.page_lbl)
+
+        self.back_btn = QToolButton()
+        self.back_btn.setAutoRaise(True)
+        self.back_btn.setFocusPolicy(Qt.NoFocus)
+        self.back_btn.clicked.connect(self._go_back)
+        self.a_back_btn = tb.addWidget(self.back_btn)
+        self.a_back_btn.setVisible(False)
         tb.addSeparator()
 
         tb.addWidget(QLabel(" Voz: "))
         self.voice_cb = QComboBox()
-        self.voice_cb.setMinimumWidth(250)
+        self.voice_cb.setMinimumWidth(180)
+        self.voice_cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for vid, label in EDGE_VOICES:
             self.voice_cb.addItem(label, ("edge", vid))
+        kokoro = kokoro_voz.voice_dir_ok(KOKORO_DIR)
+        if kokoro:
+            self.voice_cb.insertSeparator(self.voice_cb.count())
+        for vid, label in kokoro:
+            self.voice_cb.addItem(f"{label} · natural, offline", ("kokoro", vid))
         self.voice_cb.insertSeparator(self.voice_cb.count())
         for i, v in enumerate(self.reader.local_voices()):
             self.voice_cb.addItem(f"{v.name()} (Windows, offline)", ("local", i))
@@ -1533,13 +1835,14 @@ class MainWindow(QMainWindow):
         self.speed_sl = QSlider(Qt.Horizontal)
         self.speed_sl.setRange(5, 25)   # 0.5x a 2.5x
         self.speed_sl.setValue(10)
-        self.speed_sl.setFixedWidth(120)
+        self.speed_sl.setFixedWidth(90)
         self.speed_sl.setPageStep(1)
         self.speed_sl.valueChanged.connect(self._on_speed)
         tb.addWidget(self.speed_sl)
         self.speed_lbl = QLabel("1.0x")
         self.speed_lbl.setMinimumWidth(40)
         tb.addWidget(self.speed_lbl)
+        self._build_volume(tb)
         tb.addSeparator()
 
         a_zout = QAction("−", self)
@@ -1561,8 +1864,51 @@ class MainWindow(QMainWindow):
         tb.addAction(a_fit)
         tb.addSeparator()
 
-        self.page_lbl = QLabel("")
-        tb.addWidget(self.page_lbl)
+        a_goto = QAction("Ir para a página", self)
+        a_goto.setShortcut(QKeySequence("Ctrl+G"))
+        a_goto.triggered.connect(self._focus_page_edit)
+        self.addAction(a_goto)
+        a_back = QAction("Voltar à página de antes do pulo", self)
+        a_back.setShortcut(QKeySequence("Alt+Left"))
+        a_back.triggered.connect(self._go_back)
+        self.addAction(a_back)
+
+    def _build_volume(self, tb: QToolBar):
+        """Botão pequeno com a porcentagem; ao clicar abre o controle (0 a 300%)."""
+        self.vol_btn = QToolButton()
+        self.vol_btn.setAutoRaise(True)
+        self.vol_btn.setFocusPolicy(Qt.NoFocus)
+        self.vol_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaVolume))
+        self.vol_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.vol_btn.setPopupMode(QToolButton.InstantPopup)
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(10, 8, 10, 8)
+        self.vol_sl = QSlider(Qt.Horizontal)
+        self.vol_sl.setRange(0, volume.MAX_PERCENT)
+        self.vol_sl.setSingleStep(10)
+        self.vol_sl.setPageStep(25)
+        self.vol_sl.setTickPosition(QSlider.TicksBelow)
+        self.vol_sl.setTickInterval(100)
+        self.vol_sl.setFixedWidth(200)
+        self.vol_sl.setValue(100)
+        self.vol_sl.valueChanged.connect(self._on_volume)
+        lay.addWidget(self.vol_sl)
+        normal = QPushButton("100%")
+        normal.setToolTip("Voltar ao volume normal")
+        normal.clicked.connect(lambda: self.vol_sl.setValue(100))
+        lay.addWidget(normal)
+        menu = QMenu(self.vol_btn)
+        act = QWidgetAction(menu)
+        act.setDefaultWidget(box)
+        menu.addAction(act)
+        self.vol_btn.setMenu(menu)
+        tb.addWidget(self.vol_btn)
+        for key, step in (("Ctrl+Up", 10), ("Ctrl+Down", -10)):
+            a = QAction(self)
+            a.setShortcut(QKeySequence(key))
+            a.triggered.connect(lambda _=False, d=step: self.vol_sl.setValue(self.vol_sl.value() + d))
+            self.addAction(a)
 
     def _restore_prefs(self):
         voice = self.settings.value("voice", "")
@@ -1574,6 +1920,8 @@ class MainWindow(QMainWindow):
         self._on_voice(self.voice_cb.currentIndex())
         self.speed_sl.setValue(int(self.settings.value("speed", 10)))
         self._on_speed(self.speed_sl.value())
+        self.vol_sl.setValue(int(self.settings.value("volume", 100)))
+        self._on_volume(self.vol_sl.value())
 
     # ----- arquivos -----
     def open_dialog(self):
@@ -1582,10 +1930,25 @@ class MainWindow(QMainWindow):
         if path:
             self.open_file(path)
 
-    def open_file(self, path: str):
+    def open_last(self):
+        """Ao iniciar: reabre o último PDF lido, na posição em que parou."""
+        path = self.settings.value("last_file", "")
+        if not path:
+            return
+        if not Path(path).is_file():
+            self.status_lbl.setText(f"Não encontrei o último PDF aberto ({Path(path).name}); "
+                                    "ele foi movido, renomeado ou apagado.")
+            return
+        self.open_file(path, auto=True)
+
+    def open_file(self, path: str, auto=False):
+        """auto=True: aberto sozinho ao iniciar, então não interrompe com janelas de aviso."""
         try:
             doc = pymupdf.open(path)
         except Exception as e:  # noqa: BLE001
+            if auto:
+                self.status_lbl.setText(f"Não consegui reabrir o último PDF: {e}")
+                return
             QMessageBox.warning(self, APP_NAME, f"Não consegui abrir o arquivo:\n{e}")
             return
         if doc.needs_pass:
@@ -1605,6 +1968,11 @@ class MainWindow(QMainWindow):
         self.doc, self.path, self.paras = doc, path, paras
         self.reader.set_paragraphs(paras)
         self.view.load(doc, paras)
+        self._set_back(None)
+        self._hold_view = False
+        self.page_edit.setEnabled(True)
+        self.page_edit.setValidator(QIntValidator(0, 999999, self.page_edit))
+        self.page_edit.clearFocus()
         self.panel.cur_id = ""
         try:
             self.store.load(path, paras)
@@ -1618,7 +1986,10 @@ class MainWindow(QMainWindow):
         self.settings.setValue("last_file", path)
         self._on_page(0)
         if not paras:
+            self._restore_view()
             self.status_lbl.setText("Nenhum texto encontrado.")
+            if auto:
+                return
             QMessageBox.information(
                 self, APP_NAME,
                 "Esse PDF parece ser só imagem (escaneado), então não há texto para ler em voz alta.\n"
@@ -1627,18 +1998,36 @@ class MainWindow(QMainWindow):
         saved = self.settings.value(self._pos_key(), None)
         if saved is not None and 0 <= int(saved) < len(paras):
             self.reader.select(int(saved))
+        # a página que estava na tela vale mais que o parágrafo marcado: dá para ler sem usar a voz
+        self._restore_view()
+        if self.view.current_page() > 0 or self.reader.current > 0:
             self.status_lbl.setText(
-                f"{len(paras)} parágrafos · continuando de onde você parou (página {paras[int(saved)].page + 1})")
+                f"{len(paras)} parágrafos · continuando de onde você parou "
+                f"(página {self.view.current_page() + 1})")
         else:
             self.status_lbl.setText(f"{len(paras)} parágrafos encontrados · aperte Ler ou clique num parágrafo")
 
-    def _pos_key(self):
-        return "pos/" + hashlib.sha1((self.path or "").lower().encode()).hexdigest()
+    def _pos_key(self, kind="pos"):
+        """kind: "pos" = parágrafo da leitura em voz alta; "tela" = página que estava na tela."""
+        return f"{kind}/" + hashlib.sha1((self.path or "").lower().encode()).hexdigest()
+
+    def _restore_view(self):
+        try:
+            pno, frac = str(self.settings.value(self._pos_key("tela"), "")).split(":")
+            pno, frac = int(pno), float(frac)
+        except ValueError:
+            return   # PDF ainda sem posição salva
+        self.view.restore_position(pno, frac)
 
     def _save_position(self):
         pos = self._doc_pos if self.mode == "resumo" else self.reader.current
         if self.path and pos >= 0:
             self.settings.setValue(self._pos_key(), pos)
+        # enquanto a tela mostra a frase do resumo que está sendo lida, não é ali que a pessoa parou
+        ov = self.view.override
+        if self.path and not (ov and ov[0] == self.view.current_page()):
+            pno, frac = self.view.position()
+            self.settings.setValue(self._pos_key("tela"), f"{pno}:{frac:.4f}")
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls() and any(
@@ -1656,6 +2045,8 @@ class MainWindow(QMainWindow):
         self._save_position()
         self.settings.setValue("painel", "true" if self.dock.isVisible() else "false")
         self.reader.stop()
+        for synth in self.reader.synths.values():
+            synth.keep_only(set())   # não deixa nada sendo gerado depois de fechar
         super().closeEvent(e)
 
     # ----- sublinhados e anotações -----
@@ -1805,7 +2196,21 @@ class MainWindow(QMainWindow):
             self._refresh_marks(rebuild_list=False)
 
     # ----- eventos -----
+    def _step(self, move):
+        """Parágrafo anterior/próximo: a tela volta a acompanhar a leitura."""
+        self._hold_view = False
+        move()
+
+    def _toggle_read(self):
+        """Ler/pausar. Sem parágrafo marcado, começa pela página que está na tela."""
+        if self.reader.current < 0 and self.reader.state == "parado":
+            pno = self.view.current_page()
+            self.reader.play_from(next((i for i, p in enumerate(self.reader.paras) if p.page >= pno), 0))
+        else:
+            self.reader.toggle()
+
     def _on_para_clicked(self, idx):
+        self._hold_view = False
         if self.mode == "resumo" or self.reader.state in ("pausado", "parado"):
             self._read_doc(idx)
         else:
@@ -1814,16 +2219,21 @@ class MainWindow(QMainWindow):
     def _read_doc(self, idx: int):
         """Lê o PDF a partir de um parágrafo (saindo da leitura do resumo, se for o caso)."""
         self._exit_summary_mode()
+        self._hold_view = False
         self.reader.play_from(idx)
 
     def _on_current(self, idx):
+        if self._hold_view and 0 <= idx < len(self.reader.paras):
+            # a leitura chegou à página que está na tela: volta a acompanhar
+            self._hold_view = self.reader.paras[idx].page != self.view.current_page()
         if self.mode == "resumo":
             if 0 <= idx < len(self.sum_paras):
                 s = self.sum_paras[idx]
-                self.view.set_reading_override(s.page, s.rects)
+                self.view.set_reading_override(s.page, s.rects, scroll=not self._hold_view)
                 self.summary.select_pos(idx)
         else:
-            self.view.set_current(idx)
+            self.view.set_current(idx, scroll=not self._hold_view)
+        self._save_timer.start()
         if 0 <= idx < len(self.reader.paras):
             self._update_status()
 
@@ -1900,7 +2310,7 @@ class MainWindow(QMainWindow):
             rects = self.view.selection_info(pg, i0, i1)[1]
             self.sum_paras.append(Paragraph(pg, rects or [pymupdf.Rect()], text, rects))
         self.summary.set_sentences([(p.page, p.text) for p in self.sum_paras],
-                                   self.sum_data.get("total_frases", len(frases)))
+                                   self.sum_data.get("total_frases", len(frases)), len(self.doc))
         self._on_summary_marks(self.summary.chk.isChecked())
 
     def _on_summary_size(self, size: str):
@@ -1923,6 +2333,7 @@ class MainWindow(QMainWindow):
             self.reader.set_paragraphs(self.sum_paras)
             self.mode = "resumo"
             self.view.set_current(-1, scroll=False)
+        self._hold_view = False
         self.reader.play_from(max(0, pos))
 
     def _exit_summary_mode(self):
@@ -1931,6 +2342,7 @@ class MainWindow(QMainWindow):
         self.reader.set_paragraphs(self.paras)   # para a voz; ainda no modo resumo
         self.mode = "doc"
         self.view.set_reading_override(None)
+        self.summary.clear_current()
         if self._doc_pos >= 0:
             self.reader.current = self._doc_pos
             self.view.set_current(self._doc_pos, scroll=False)
@@ -1944,15 +2356,14 @@ class MainWindow(QMainWindow):
         if not self.sum_paras:
             return
         lines = [f"Resumo — {Path(self.path).name}" if self.path else "Resumo", ""]
-        last = None
+        blocks: dict[int, list[str]] = {}
         for s in self.sum_paras:
-            if s.page != last:
-                if last is not None:
-                    lines.append("")
-                lines.append(f"Pág. {s.page + 1}")
-                last = s.page
-            lines.append(f"• {s.text}")
-        QApplication.clipboard().setText("\n".join(lines))
+            blocks.setdefault(s.page // resumo.BLOCK_PAGES, []).append(s.text)
+        for b, texts in blocks.items():
+            lines.append(resumo.block_label(b * resumo.BLOCK_PAGES, len(self.doc)))
+            lines.append(" ".join(texts))
+            lines.append("")
+        QApplication.clipboard().setText("\n".join(lines).rstrip() + "\n")
         self.status_lbl.setText("Resumo copiado.")
 
     def _on_summary_context(self, pos: int, gpos):
@@ -1987,8 +2398,9 @@ class MainWindow(QMainWindow):
     def _on_online_failed(self, err):
         local_idx = next((i for i in range(self.voice_cb.count())
                           if (self.voice_cb.itemData(i) or ("",))[0] == "local"), -1)
-        msg = ("Não consegui gerar a voz online (sem internet?).\n\n"
-               f"Detalhe: {err}")
+        what = ("com a voz do Kokoro" if self.reader.voice[0] == "kokoro"
+                else "a voz online (sem internet?)")
+        msg = f"Não consegui gerar {what}.\n\nDetalhe: {err}"
         if local_idx >= 0:
             msg += "\n\nVou trocar para a voz do Windows (offline) e continuar."
         QMessageBox.warning(self, APP_NAME, msg)
@@ -2004,6 +2416,7 @@ class MainWindow(QMainWindow):
         self.reader.set_voice(tuple(d))
         self.reader.set_speed(self.speed_sl.value() / 10)
         self.settings.setValue("voice", f"{d[0]}:{d[1]}")
+        self._on_volume(self.vol_sl.value())   # atualiza o aviso das vozes do Windows
 
     def _on_speed(self, v):
         speed = v / 10
@@ -2011,9 +2424,72 @@ class MainWindow(QMainWindow):
         self.reader.set_speed(speed)
         self.settings.setValue("speed", v)
 
+    def _on_volume(self, v):
+        self.reader.set_volume(v / 100)
+        self.vol_btn.setText(f"{v}%")
+        tip = "Volume (Ctrl+↑ / Ctrl+↓)"
+        if self.reader.voice[0] == "local":
+            tip += "\nAs vozes do Windows vão só até 100%"
+        self.vol_btn.setToolTip(tip)
+        self.settings.setValue("volume", v)
+
     def _on_page(self, pno):
         if self.doc:
-            self.page_lbl.setText(f"  Página {pno + 1} de {len(self.doc)}  ")
+            if not self.page_edit.hasFocus():   # não atropela o número que está sendo digitado
+                self.page_edit.setText(str(pno + 1))
+            self.page_lbl.setText(f" de {len(self.doc)}  ")
+            self._save_timer.start()
+
+    # ----- ir para uma página e voltar -----
+    def _focus_page_edit(self):
+        if self.doc:
+            self.page_edit.setFocus(Qt.ShortcutFocusReason)
+            self.page_edit.selectAll()
+
+    def eventFilter(self, obj, e):
+        if obj is self.page_edit:
+            if e.type() == QEvent.MouseButtonPress and not obj.hasFocus():
+                self._focus_page_edit()   # um clique já seleciona o número: é só digitar por cima
+                return True
+            if e.type() == QEvent.KeyPress and e.key() == Qt.Key_Escape:
+                self.view.setFocus()
+                self._on_page(self.view.current_page())
+                return True
+            if e.type() == QEvent.FocusOut:
+                # desistiu de digitar: volta a mostrar a página atual
+                QTimer.singleShot(0, lambda: self._on_page(self.view.current_page()))
+        return super().eventFilter(obj, e)
+
+    def _go_to_typed_page(self):
+        text = self.page_edit.text().strip()
+        if not self.doc or not text:
+            return
+        pno = max(1, min(int(text), len(self.doc))) - 1   # número alto demais vai para a última
+        self.view.setFocus()   # devolve Espaço e setas para a leitura
+        if pno != self.view.current_page():
+            here = self.view.position()
+            self._move_view(lambda: self.view.go_to_page(pno), here)
+        self._on_page(self.view.current_page())
+
+    def _go_back(self):
+        """Volta ao ponto exato de antes do pulo; o botão passa a apontar para onde estava agora."""
+        if self._back_pos is None:
+            return
+        target, here = self._back_pos, self.view.position()
+        self._move_view(lambda: self.view.restore_position(*target), here)
+
+    def _move_view(self, move, came_from: tuple[int, float]):
+        page = self.view.current_page()
+        self._hold_view = self.reader.state in ("lendo", "carregando", "pausado")
+        move()
+        self._set_back(came_from, page)
+
+    def _set_back(self, pos: tuple[int, float] | None, page: int = 0):
+        self._back_pos = pos
+        self.a_back_btn.setVisible(pos is not None)
+        if pos is not None:
+            self.back_btn.setText(f"↩ Voltar à {page + 1}")
+            self.back_btn.setToolTip(f"Voltar para a página {page + 1}, onde você estava (Alt+←)")
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_PageDown:
@@ -2055,6 +2531,29 @@ def _diagnostico(out: Path) -> int:
         lines.append(f"tocar mp3: {result['status']}")
     except Exception as e:  # noqa: BLE001
         lines.append(f"voz online: ERRO {type(e).__name__}: {e}")
+    try:
+        loop, got = QEventLoop(), []
+        dec = volume.Decoder(str(CACHE_DIR / "diagnostico.mp3"), lambda x: (got.append(x), loop.quit()))
+        QTimer.singleShot(8000, loop.quit)
+        if not got:
+            loop.exec()
+        x = got[0]
+        y = volume.amplify(x, 3.0)
+        lines.append(f"volume 300%: ok (media {abs(x).mean():.3f} -> {abs(y).mean():.3f}, pico {abs(y).max():.2f})")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"volume 300%: ERRO {type(e).__name__}: {e}")
+    try:
+        ks = kokoro_voz.KokoroSynth(KOKORO_DIR, CACHE_DIR)
+        voices = kokoro_voz.voice_dir_ok(KOKORO_DIR)
+        lines.append(f"vozes kokoro: {[v for v, _ in voices]}")
+        if voices:
+            ks._load()
+            job = {"key": "diagnostico", "text": "Teste da atenção.", "voice": voices[0][0],
+                   "rate": "+0%", "cancel": False, "run": None}
+            ks._generate(job)
+            lines.append(f"kokoro: ok ({ks.path_for('diagnostico').stat().st_size} bytes)")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"kokoro: ERRO {type(e).__name__}: {e}")
     lines.append(f"resumo: versao {resumo.ALGO_VERSION}")
     out.write_text("\n".join(lines), "utf-8")
     return 0
@@ -2084,6 +2583,8 @@ def main():
     args = [a for a in sys.argv[1:] if a.lower().endswith(".pdf")]
     if args:
         QTimer.singleShot(50, lambda: win.open_file(args[0]))
+    else:
+        QTimer.singleShot(50, win.open_last)
     sys.exit(app.exec())
 
 

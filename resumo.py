@@ -17,7 +17,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-ALGO_VERSION = 1
+ALGO_VERSION = 2   # 2: um resumo por bloco de 50 páginas
 
 # tamanho do resumo: (fração das frases, mínimo, máximo)
 SIZES = {
@@ -25,7 +25,7 @@ SIZES = {
     "medio": (0.10, 8, 90),
     "longo": (0.20, 12, 180),
 }
-PAGES_PER_SEGMENT = 8   # garante que o resumo cubra o livro todo, não só o começo
+BLOCK_PAGES = 50   # um resumo a cada 50 páginas (cada bloco tem a sua cota de frases)
 
 _STOP_RAW = """
 a o e é de do da dos das em no na nos nas um uma uns umas para pra por com sem que se ao aos à às
@@ -59,8 +59,9 @@ _ABBREV = {"sr", "sra", "dr", "dra", "prof", "profa", "p", "pp", "fig", "figs", 
            "eds", "vol", "n", "no", "nº", "cap", "et", "al", "etc", "ex", "eg", "ie", "vs",
            "cf", "op", "cit", "ibid", "jr", "st", "mr", "mrs", "ms", "aprox", "obs", "pág"}
 _END_TOKEN = re.compile(r"[.!?…][\"”»')\]]*$")
-# número de citação grudado na palavra: "vigília1." -> "vigília."; "psiquiátricos9,10." -> "psiquiátricos."
-_GLUED_CIT = re.compile(r"(?<=[^\W\d_])\d+(?:[–,\-]\d+)*(?=[\s.,;:!?)\]”\"»]|$)")
+# número de citação grudado na palavra ou no parêntese: "vigília1." -> "vigília.";
+# "psiquiátricos9,10." -> "psiquiátricos."; "(GWAS)24–26," -> "(GWAS),"
+_GLUED_CIT = re.compile(r"(?:(?<=[^\W\d_])|(?<=[)\]]))\d+(?:[–,\-]\d+)*(?=[\s.,;:!?)\]”\"»]|$)")
 _WORD = re.compile(r"\w+", re.UNICODE)
 # cara de referência bibliográfica: "Lane, J. M. ...", links, DOI, "(2019)." no fim de citação
 _REFERENCE = re.compile(
@@ -252,7 +253,7 @@ def select(sents: list[Sentence], scores: list[float], sim: list[dict[int, float
 
     segs: dict[int, list[int]] = defaultdict(list)
     for i in cand:
-        segs[sents[i].page // PAGES_PER_SEGMENT].append(i)
+        segs[sents[i].page // BLOCK_PAGES].append(i)
     quotas = {}
     for sg, lst in segs.items():
         quotas[sg] = len(lst) * k / len(cand)
@@ -273,6 +274,13 @@ def select(sents: list[Sentence], scores: list[float], sim: list[dict[int, float
             picked.append(i)
         chosen.extend(picked)
     return sorted(chosen)
+
+
+def block_label(page: int, npages: int) -> str:
+    """Título do bloco de 50 páginas em que a página (começando em 0) está: "Páginas 1–50"."""
+    start = page // BLOCK_PAGES * BLOCK_PAGES
+    end = min(start + BLOCK_PAGES, npages)
+    return f"Página {start + 1}" if end == start + 1 else f"Páginas {start + 1}–{end}"
 
 
 def summarize(paras, words_of, progress=None) -> dict:

@@ -10,6 +10,8 @@ __pycache__/
 # --- Dados pessoais de quem usa o app ---
 # sublinhados, anotações e resumos salvos de cada PDF
 anotacoes/
+# modelo de voz do Kokoro (325 MB), baixado à parte
+vozes/
 # PDFs que estiverem na pasta (livros, artigos)
 *.pdf
 

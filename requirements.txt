@@ -2,3 +2,6 @@
 pymupdf
 edge-tts
 pyinstaller
+numpy
+onnxruntime
+espeakng-loader
